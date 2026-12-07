@@ -1,6 +1,7 @@
 # secrets + local state
 config.json
 state.json
+state.json.lock
 *.tmp
 service.log
 windows_backup.json

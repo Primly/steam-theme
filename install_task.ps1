@@ -17,10 +17,17 @@
 $ErrorActionPreference = "Stop"
 $dir = Split-Path -Parent $MyInvocation.MyCommand.Path
 
-$pythonw = (Get-Command pythonw -ErrorAction SilentlyContinue).Source
-if (-not $pythonw) {
-    $py = (Get-Command python).Source
-    $pythonw = Join-Path (Split-Path $py) "pythonw.exe"
+# Prefer the app's isolated environment when present; this avoids changing
+# dependencies used by other Python applications on the same machine.
+$venvPythonw = Join-Path $dir ".venv\Scripts\pythonw.exe"
+if (Test-Path $venvPythonw) {
+    $pythonw = $venvPythonw
+} else {
+    $pythonw = (Get-Command pythonw -ErrorAction SilentlyContinue).Source
+    if (-not $pythonw) {
+        $py = (Get-Command python).Source
+        $pythonw = Join-Path (Split-Path $py) "pythonw.exe"
+    }
 }
 if (-not (Test-Path $pythonw)) { throw "pythonw.exe not found" }
 
@@ -73,6 +80,8 @@ Register-ScheduledTask -TaskName "SteamThemeUI" -Force `
     -Trigger $logon -Settings $svcSettings -Principal $principal | Out-Null
 Remove-LegacyTask "SteamWallpaperUI"
 
+Write-Host ""
+Write-Host "Python: $pythonw"
 Write-Host ""
 Write-Host "Installed:"
 Write-Host "  SteamTheme         (logon -> polling service)"

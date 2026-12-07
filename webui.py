@@ -57,23 +57,46 @@ MAX_BODY_BYTES = 256 * 1024          # config JSON is a few KB; cap abuse
 MAX_LOG_LINES = 1000
 REDO_MODES = {"reapply", "regenerate", "refetch"}
 LOCAL_HOSTNAMES = {"127.0.0.1", "localhost", "::1", "[::1]"}
-# one pipeline run at a time across the UI's trigger endpoints: concurrent
-# check_once/reapply threads race on state.json, slides/ and the cache.
-# Ultimate Fetch / Regenerate All take the same lock, so batch jobs and quick
-# triggers are mutually exclusive too. (The separate service poller is another
-# process — atomic state writes bound that cross-process race.)
+# Fast same-process rejection plus the OS-backed cross-process lock from
+# main.pipeline_lock. Both UI jobs and the background poller use the latter,
+# so they cannot race state.json, slides/, the cache, or theme application.
 _PIPELINE_LOCK = threading.Lock()
 
 
-def _spawn_locked(work):
-    """Run work() in a daemon thread holding _PIPELINE_LOCK. Returns False if
-    a run is already in progress (caller sends 409); releases the lock if the
-    thread cannot start. work() must release the lock in its finally."""
+def _spawn_locked(work, cfg=None):
+    """Start work() under both pipeline locks; False means already busy.
+
+    The worker releases both locks, including when work() raises. Acquiring
+    the OS lock before answering lets the UI return 409 instead of claiming
+    a job started while the service is busy.
+    """
     if not _PIPELINE_LOCK.acquire(blocking=False):
         return False
+    import main as app
     try:
-        threading.Thread(target=work, daemon=True).start()
+        lock = app.pipeline_lock(
+            cfg if cfg is not None else app.load_config(), blocking=False)
+        lock.__enter__()
+    except app.PipelineBusy:
+        _PIPELINE_LOCK.release()
+        return False
+    except Exception:
+        _PIPELINE_LOCK.release()
+        raise
+
+    def runner():
+        try:
+            work()
+        finally:
+            try:
+                lock.__exit__(None, None, None)
+            finally:
+                _PIPELINE_LOCK.release()
+
+    try:
+        threading.Thread(target=runner, daemon=True).start()
     except RuntimeError:
+        lock.__exit__(None, None, None)
         _PIPELINE_LOCK.release()
         return False
     return True
@@ -86,6 +109,40 @@ def load_config():
         return app.load_config()
     with open(CONFIG_PATH, encoding="utf-8") as f:
         return json.load(f)
+
+
+def _secure_config_file(path):
+    """Restrict config.json to the current OS user before it is installed.
+
+    chmod sets the POSIX mode. Windows ignores those permission bits, so use
+    a protected DACL containing only the current process user's SID instead.
+    Scheduled tasks and the UI run as that same user and retain full access.
+    """
+    if os.name != "nt":
+        os.chmod(path, 0o600)
+        return
+    import ntsecuritycon
+    import win32api
+    import win32con
+    import win32security
+
+    token = win32security.OpenProcessToken(
+        win32api.GetCurrentProcess(), win32con.TOKEN_QUERY)
+    try:
+        user_sid = win32security.GetTokenInformation(
+            token, win32security.TokenUser)[0]
+    finally:
+        token.Close()
+    dacl = win32security.ACL()
+    dacl.AddAccessAllowedAce(win32security.ACL_REVISION,
+                             ntsecuritycon.FILE_ALL_ACCESS, user_sid)
+    descriptor = win32security.SECURITY_DESCRIPTOR()
+    descriptor.SetSecurityDescriptorDacl(1, dacl, 0)
+    win32security.SetFileSecurity(
+        path,
+        win32security.DACL_SECURITY_INFORMATION
+        | win32security.PROTECTED_DACL_SECURITY_INFORMATION,
+        descriptor)
 
 
 def save_config(cfg):
@@ -103,11 +160,10 @@ def save_config(cfg):
                 app.safe_join(BASE_DIR, val)
             except ValueError:
                 raise ValueError(f"{key!r} must be a path inside the app folder")
-    tmp = CONFIG_PATH + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, indent=2)
-    os.chmod(tmp, 0o600)  # the file holds every API key — owner-only
-    os.replace(tmp, CONFIG_PATH)  # atomic on Windows
+    # config.json holds every API key: private temp file, owner-only ACL/mode,
+    # then an atomic replacement that concurrent readers never see partially.
+    app._atomic_json_write(CONFIG_PATH, cfg,
+                           before_replace=_secure_config_file)
 
 
 # ------------------------------------------------------------------- testers
@@ -661,27 +717,24 @@ class Handler(BaseHTTPRequestHandler):
             def work():
                 import shutil
                 import main as app
+                cfg = app.load_config()
+                log = app._log_factory(cfg)
+                state = app.load_state(cfg)
+                cache_key = str(state.get("last_cache_key")
+                                or state.get("last_appid") or "")
                 try:
-                    cfg = app.load_config()
-                    log = app._log_factory(cfg)
-                    state = app.load_state(cfg)
-                    cache_key = str(state.get("last_cache_key")
-                                    or state.get("last_appid") or "")
-                    try:
-                        if mode == "reapply":
-                            app.reapply(cfg, log)
-                            return
-                        if mode == "refetch" and cache_key:
-                            target = app.safe_join(
-                                app.cfg_path(cfg, "cache_dir", "cache"), cache_key)
-                            shutil.rmtree(target, ignore_errors=True)
-                            log(f"redo: cleared cache for {cache_key} "
-                                "(art + upscales will be re-created)")
-                        app.check_once(cfg, log, force=True)
-                    except Exception as e:
-                        log(f"redo error: {e}")
-                finally:
-                    _PIPELINE_LOCK.release()
+                    if mode == "reapply":
+                        app.reapply(cfg, log)
+                        return
+                    if mode == "refetch" and cache_key:
+                        target = app.safe_join(
+                            app.cfg_path(cfg, "cache_dir", "cache"), cache_key)
+                        shutil.rmtree(target, ignore_errors=True)
+                        log(f"redo: cleared cache for {cache_key} "
+                            "(art + upscales will be re-created)")
+                    app.check_once(cfg, log, force=True)
+                except Exception as e:
+                    log(f"redo error: {e}")
             if not _spawn_locked(work):
                 self._send(409, {"ok": False,
                                  "error": "a pipeline run is already in progress"})
@@ -717,21 +770,18 @@ class Handler(BaseHTTPRequestHandler):
                 return
 
             def work():
+                log = app._log_factory(cfg)
+                log(f"hero choice: candidate #{index + 1} selected for {key} "
+                    "— regenerating the theme")
                 try:
-                    log = app._log_factory(cfg)
-                    log(f"hero choice: candidate #{index + 1} selected for {key} "
-                        "— regenerating the theme")
-                    try:
-                        # regenerate THE theme this pick belongs to — never the
-                        # detected game (Wallpaper Engine is excluded and would
-                        # abort the run before reaching the theme)
-                        app.check_once(cfg, log, force=True,
-                                       cache_key_override=key)
-                    except Exception as e:
-                        log(f"hero-choice regenerate error: {e}")
-                finally:
-                    _PIPELINE_LOCK.release()
-            if not _spawn_locked(work):
+                    # regenerate THE theme this pick belongs to — never the
+                    # detected game (Wallpaper Engine is excluded and would
+                    # abort the run before reaching the theme)
+                    app.check_once(cfg, log, force=True,
+                                   cache_key_override=key)
+                except Exception as e:
+                    log(f"hero-choice regenerate error: {e}")
+            if not _spawn_locked(work, cfg):
                 self._send(409, {"ok": False,
                                  "error": "a pipeline run is already in progress"})
                 return
@@ -752,10 +802,6 @@ class Handler(BaseHTTPRequestHandler):
             import main as app
             cfg = app.load_config()
             with_videos = bool(body.get("videos", True))
-            if not _PIPELINE_LOCK.acquire(blocking=False):
-                self._send(409, {"ok": False,
-                                 "error": "a pipeline run is already in progress"})
-                return
             REGEN.update(running=True, done=0, total=0, current="",
                          cancel_requested=False, paused=False, stats=None,
                          error=None, videos=with_videos)
@@ -777,13 +823,10 @@ class Handler(BaseHTTPRequestHandler):
                 finally:
                     REGEN["running"] = False
                     REGEN["current"] = ""
-                    _PIPELINE_LOCK.release()
-            try:
-                threading.Thread(target=work, daemon=True).start()
-            except RuntimeError:
-                _PIPELINE_LOCK.release()
+            if not _spawn_locked(work, cfg):
                 REGEN["running"] = False
-                self._send(500, {"ok": False, "error": "could not start worker"})
+                self._send(409, {"ok": False,
+                                 "error": "a pipeline run is already in progress"})
                 return
             self._send(200, {"ok": True,
                              "detail": "Regenerate All started — artwork "
@@ -832,10 +875,6 @@ class Handler(BaseHTTPRequestHandler):
                                           "configure it in the Upscaling "
                                           "section first"})
                 return
-            if not _PIPELINE_LOCK.acquire(blocking=False):
-                self._send(409, {"ok": False,
-                                 "error": "a pipeline run is already in progress"})
-                return
             FETCH_ALL.update(running=True, done=0, total=0, current="",
                              cancel_requested=False, stats=None, error=None,
                              upscale=with_up)
@@ -856,13 +895,10 @@ class Handler(BaseHTTPRequestHandler):
                 finally:
                     FETCH_ALL["running"] = False
                     FETCH_ALL["current"] = ""
-                    _PIPELINE_LOCK.release()
-            try:
-                threading.Thread(target=work, daemon=True).start()
-            except RuntimeError:
-                _PIPELINE_LOCK.release()
+            if not _spawn_locked(work, cfg):
                 FETCH_ALL["running"] = False
-                self._send(500, {"ok": False, "error": "could not start worker"})
+                self._send(409, {"ok": False,
+                                 "error": "a pipeline run is already in progress"})
                 return
             self._send(200, {"ok": True,
                              "detail": "Ultimate Fetch started" +
@@ -889,26 +925,23 @@ class Handler(BaseHTTPRequestHandler):
 
             def work():
                 import main as app
+                cfg = app.load_config()
+                log = app._log_factory(cfg)
                 try:
-                    cfg = app.load_config()
-                    log = app._log_factory(cfg)
-                    try:
-                        app.reapply_from_cache(cfg, log, key)
-                    except FileNotFoundError:
-                        # art is cached but the theme was never generated
-                        # (Ultimate Fetch / Regenerate All): build it now
-                        if key.isdigit():
-                            log(f"gallery: '{key}' has art but no theme yet — "
-                                "generating it from the cached art")
-                            app.check_once(cfg, log, force=True,
-                                           appid_override=int(key))
-                        else:
-                            log(f"gallery: '{key}' has no cached theme — it "
-                                "will be themed next time it is played")
-                    except Exception as e:
-                        log(f"gallery apply error: {e}")
-                finally:
-                    _PIPELINE_LOCK.release()
+                    app.reapply_from_cache(cfg, log, key)
+                except FileNotFoundError:
+                    # art is cached but the theme was never generated
+                    # (Ultimate Fetch / Regenerate All): build it now
+                    if key.isdigit():
+                        log(f"gallery: '{key}' has art but no theme yet — "
+                            "generating it from the cached art")
+                        app.check_once(cfg, log, force=True,
+                                       appid_override=int(key))
+                    else:
+                        log(f"gallery: '{key}' has no cached theme — it "
+                            "will be themed next time it is played")
+                except Exception as e:
+                    log(f"gallery apply error: {e}")
             if not _spawn_locked(work):
                 self._send(409, {"ok": False,
                                  "error": "a pipeline run is already in progress"})
@@ -917,24 +950,21 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/release-hold":
             def work():
                 import main as app
+                cfg = app.load_config()
+                log = app._log_factory(cfg)
+                state = app.load_state(cfg)
+                hold = state.pop("manual_hold", None)
+                if not hold:
+                    log("release-hold: no manual theme hold was active")
+                    return
+                app.save_state(cfg, state)
+                log(f"manual theme hold released "
+                    f"('{hold.get('name') or hold.get('identity')}') — "
+                    "auto-theming resumed")
                 try:
-                    cfg = app.load_config()
-                    log = app._log_factory(cfg)
-                    state = app.load_state(cfg)
-                    hold = state.pop("manual_hold", None)
-                    if not hold:
-                        log("release-hold: no manual theme hold was active")
-                        return
-                    app.save_state(cfg, state)
-                    log(f"manual theme hold released "
-                        f"('{hold.get('name') or hold.get('identity')}') — "
-                        "auto-theming resumed")
-                    try:
-                        app.check_once(cfg, log)  # catch up to the last-played game
-                    except Exception as e:
-                        log(f"release-hold check error: {e}")
-                finally:
-                    _PIPELINE_LOCK.release()
+                    app.check_once(cfg, log)  # catch up to the last-played game
+                except Exception as e:
+                    log(f"release-hold check error: {e}")
             if not _spawn_locked(work):
                 self._send(409, {"ok": False,
                                  "error": "a pipeline run is already in progress"})
@@ -945,17 +975,14 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/restore":
             def work():
                 import main as app
+                log = app._log_factory(app.load_config())
                 try:
-                    log = app._log_factory(app.load_config())
-                    try:
-                        app.theme_mod.restore_windows_look(log)
-                    except FileNotFoundError:
-                        log("restore: no snapshot found "
-                            "(windows_backup.json missing — nothing was ever applied?)")
-                    except Exception as e:
-                        log(f"restore error: {e}")
-                finally:
-                    _PIPELINE_LOCK.release()
+                    app.theme_mod.restore_windows_look(log)
+                except FileNotFoundError:
+                    log("restore: no snapshot found "
+                        "(windows_backup.json missing — nothing was ever applied?)")
+                except Exception as e:
+                    log(f"restore error: {e}")
             if not _spawn_locked(work):
                 self._send(409, {"ok": False,
                                  "error": "a pipeline run is already in progress"})
@@ -965,15 +992,12 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/run-now":
             def work():
                 import main as app
+                cfg = app.load_config()
+                log = app._log_factory(cfg)
                 try:
-                    cfg = app.load_config()
-                    log = app._log_factory(cfg)
-                    try:
-                        app.check_once(cfg, log, force=True)
-                    except Exception as e:
-                        log(f"run-now error: {e}")
-                finally:
-                    _PIPELINE_LOCK.release()
+                    app.check_once(cfg, log, force=True)
+                except Exception as e:
+                    log(f"run-now error: {e}")
             if not _spawn_locked(work):
                 self._send(409, {"ok": False,
                                  "error": "a pipeline run is already in progress"})

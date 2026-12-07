@@ -4,7 +4,7 @@ This document explains how the app works, maps every module, and records the
 decisions and recent changes so another engineer (or another agent in a
 different harness) can pick up and keep improving it with minimal ramp-up.
 
-Current version: **1.12.5**
+Current version: **1.12.6**
 
 ---
 
@@ -265,7 +265,19 @@ app directory by `save_config` + `cfg_path` / `safe_join`.
 - The web server binds **127.0.0.1 only** and enforces a **DNS-rebinding +
   CSRF guard** (`_local_only`: hostname allow-list, exact-Origin match,
   `Sec-Fetch-Site` rejection). It holds every API key, so this is load-bearing.
-- **Path traversal**: `safe_join`/`cfg_path` confine every path-derived read.
+- **Path traversal**: `safe_join`/`cfg_path` use `realpath` to confine every
+  path-derived read, including symlink escapes; theme keys and monitor roles
+  are whitelisted before becoming path components.
+- **Cross-process single-flight**: `main.pipeline_lock` uses an OS-backed byte
+  lock at `state.json.lock` (`msvcrt` on Windows, `flock` on POSIX). The UI
+  acquires it non-blockingly and returns 409 when busy; the service/CLI wait.
+  OS handle cleanup releases it after exceptions or process termination.
+- **Atomic writes**: `_atomic_json_write` uses a unique temp file per writer
+  plus `os.replace`, with a bounded retry for transient Windows destination
+  replacement collisions; `save_config` supplies a permission hook (`0600` on
+  POSIX, a protected current-user-only DACL via pywin32 on Windows).
+- **Download containment**: streamed art/image/video reads have hard byte caps,
+  HTTPS validation, and per-source error handling.
 - **INI/JS injection**: `wallpaper._ini_safe` (theme names, from a VLM, are
   untrusted), `srgb_effects._safe_color` (palette colors are `#RRGGBB`-regex
   checked before being interpolated into a JS file), Linux D-Bus scripts build
@@ -279,7 +291,7 @@ app directory by `save_config` + `cfg_path` / `safe_join`.
 
 ## 8. Testing
 
-- `python -m unittest discover -s tests` (stdlib only; ~274 tests).
+- `python -m unittest discover -s tests` (stdlib only; ~311 tests).
 - Covers path sandboxing, palette math, Steam parsing, art caching, the
   regenerate/upscale passes, live-wallpaper graph conversion, and the web UI
   (incl. the local-only guard).
@@ -443,6 +455,23 @@ No behavior changed; all fixes are defensive.
   `widgets_values_named` and the `widgets_values` array ComfyUI reads, walking
   top-level nodes and subgraph contents (`<instance>_<node>` ids). Called from
   `livewall.generate` and `upscale._comfy` after `workflow_meta`.
+
+### 1.12.6 — merged hardening + true cross-process locking
+
+- Integrates security PR #9 and the Pillow 13 requirement (`>=13,<14`). CI
+  actions are SHA-pinned with read-only contents permission; dependency upper
+  bounds and systemd path escaping are included.
+- Replaces the UI-only single-flight gate with `pipeline_lock(cfg)`, shared by
+  every UI trigger/batch job and by the service/CLI entry points. UI contention
+  returns 409 before announcing a run; service polls wait their turn.
+- `_atomic_json_write` no longer uses a shared `<path>.tmp`: concurrent UI and
+  service writers each get a unique file, then atomically replace the target.
+- Windows `config.json` security now uses an actual protected DACL containing
+  only the current process user's SID (not a no-op `chmod`). POSIX uses `0600`.
+- `install_task.ps1` prefers `.venv\Scripts\pythonw.exe`, allowing Pillow 13
+  without altering packages belonging to other Python apps. Regression tests
+  cover real second-process exclusion/crash release, concurrent writers, UI
+  rejection while the service lock is held, and the resulting Windows ACL.
 
 ### 1.12.5 — hero pick targets its theme
 

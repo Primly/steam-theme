@@ -10,7 +10,7 @@ artwork and named by AI. Play a game, and your whole PC reskins itself.
 [![CI](https://github.com/Primly/steam-theme/actions/workflows/ci.yml/badge.svg)](https://github.com/Primly/steam-theme/actions/workflows/ci.yml)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%28KDE%20Plasma%206%29-blue)](https://github.com/Primly/steam-theme)
 [![Python](https://img.shields.io/badge/python-3.10%2B-3776ab)](https://www.python.org/)
-[![Version](https://img.shields.io/badge/version-1.12.5-66c0f4)](https://github.com/Primly/steam-theme/releases)
+[![Version](https://img.shields.io/badge/version-1.12.6-66c0f4)](https://github.com/Primly/steam-theme/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 ---
@@ -132,11 +132,16 @@ there, one at a time, pressing Enter after each.
 
 ### 3. Install the app's Python packages
 
-From the project folder:
+From the project folder (a virtual environment avoids dependency conflicts
+with other Python apps):
 
 ```powershell
-pip install -r requirements.txt
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
+
+Use `.venv\Scripts\python.exe` in place of `python` for the commands below.
+The scheduled-task installer detects `.venv` automatically.
 
 ### 4. First run
 
@@ -726,6 +731,7 @@ Everything the app writes stays inside its own folder:
 | `cache/<appid>/livewall/` | looping wallpaper videos + their Wallpaper Engine `project.json` (per hero-image hash) |
 | `cache/video_queue.json` | live-wallpaper jobs deferred while a game is running (drained automatically) |
 | `state.json` | last themed game, manual hold (gitignored) |
+| `state.json.lock` | OS-backed coordination lock shared by the service, UI, and CLI (gitignored) |
 | `service.log` | what the service has been doing (gitignored) |
 | `windows_backup.json` / `desktop_backup.json` | pre-app desktop snapshot |
 
@@ -733,17 +739,23 @@ Everything the app writes stays inside its own folder:
 
 - **Your keys stay local.** `config.json` holds your Steam / SteamGridDB /
   Topaz / AI keys. It is gitignored and is never transmitted anywhere except
-  to the service each key belongs to. Only the placeholder
-  `config.example.json` is committed.
+  to the service each key belongs to. Saving restricts it to the current user
+  (`0600` on POSIX; a protected, current-user-only DACL on Windows). Only the
+  placeholder `config.example.json` is committed.
 - **The config UI is localhost-only.** It binds to `127.0.0.1` and verifies
   the `Host`/`Origin` headers on every request — this blocks DNS-rebinding
   and cross-site (CSRF) requests from web pages, including pages served by
   *other localhost apps* (dev servers, LM Studio, SignalRGB, …), since
   `Origin` must match the server's own origin exactly.
 - **Config-supplied paths are sandboxed.** `cache_dir`, `state_file` and
-  `log_file` must resolve inside the app folder, so a hostile config can't
-  turn the log viewer into a file reader or the refetch button into a
-  directory deleter.
+  `log_file` must resolve inside the app folder (including symlinks), so a
+  hostile config can't turn the log viewer into a file reader or the refetch
+  button into a directory deleter.
+- **Jobs are single-flight across processes.** The UI, background service,
+  and CLI share an OS-backed lock; state/palette writes use unique temporary
+  files and atomic replacement, so concurrent readers never see partial JSON.
+- **Downloads are bounded.** Artwork and generated media use streamed reads,
+  hard byte caps, HTTPS checks, and per-source error containment.
 - **Machine-generated content is untrusted by default.** VLM theme names are
   control-character-stripped before entering INI-like files, palette colors
   are validated as `#RRGGBB` before being baked into anything SignalRGB
@@ -755,7 +767,7 @@ Everything the app writes stays inside its own folder:
 ## 🧪 Development
 
 ```bash
-python -m unittest discover -s tests -v   # 274 tests
+python -m unittest discover -s tests -v   # 311 tests
 ```
 
 - `wallpaper.py` — shared, platform-agnostic compositing
@@ -802,6 +814,15 @@ CI. Platform-specific tests skip cleanly on the other OS.
 
 ## 📜 Changelog
 
+- **1.12.6** — **security hardening + Windows/cross-process concurrency**:
+  integrates the full hardening pass (path/symlink containment, Konsole
+  profile-injection protection, bounded streamed downloads, robust config/UI
+  parsing, CI pinning, and dependency bounds) and updates to Pillow 13. The
+  UI-only job lock is now an OS-backed `state.json.lock` shared with the
+  service and CLI, with correct release after errors or process termination.
+  State/config writes use collision-proof temporary files; saving config
+  enforces current-user-only permissions on both POSIX and Windows. The
+  Windows task installer prefers `.venv` to isolate app dependencies.
 - **1.12.5** — **hero picks actually apply**: the gallery's hero picker ran
   `check_once(force=True)` without a target, so it re-detected the last-played
   app — usually Wallpaper Engine, which is on the exclude list — and returned

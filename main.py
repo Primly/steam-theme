@@ -15,12 +15,15 @@ Usage:
 """
 
 import argparse
+import errno
 import hashlib
 import json
 import os
 import re
 import sys
+import tempfile
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 
 import artwork
@@ -37,7 +40,7 @@ else:
     import linux_theme as theme_mod
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-__version__ = "1.12.5"
+__version__ = "1.12.6"
 
 
 def safe_join(base, *parts):
@@ -118,20 +121,103 @@ def load_state(cfg):
         return {}
 
 
-def _atomic_json_write(path, obj):
-    """tmp + os.replace so a crash or concurrent reader never sees a partial
-    file (load_state maps truncated JSON to {} and silently loses state)."""
-    tmp = path + ".tmp"
+def _atomic_json_write(path, obj, before_replace=None):
+    """Atomically replace a JSON file without sharing a temp pathname.
+
+    Unique temp files matter because the UI and service are separate
+    processes: a fixed '<file>.tmp' lets concurrent writers truncate or move
+    each other's file. before_replace can set permissions on the private temp
+    file before it becomes visible at the destination. Windows can return a
+    transient sharing/access error when two replacements target the same path,
+    so those errors get a bounded retry without giving up atomicity.
+    """
+    directory = os.path.dirname(path) or "."
+    tmp = None
     try:
-        with open(tmp, "w", encoding="utf-8") as f:
+        with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=directory,
+                prefix="." + os.path.basename(path) + ".", suffix=".tmp",
+                delete=False) as f:
+            tmp = f.name
             json.dump(obj, f, indent=2)
-        os.replace(tmp, path)
+        if before_replace:
+            before_replace(tmp)
+        for attempt in range(100):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError as e:
+                # MoveFileExW can transiently reject concurrent replacements
+                # of the same destination. Other permission errors are real.
+                if (getattr(e, "winerror", None) not in (5, 32)
+                        or attempt == 99):
+                    raise
+                time.sleep(0.01)
     except BaseException:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
+        if tmp:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
         raise
+
+
+class PipelineBusy(RuntimeError):
+    """Another Steam Theme process is already running a pipeline job."""
+
+
+@contextmanager
+def pipeline_lock(cfg, blocking=True):
+    """Serialize pipeline work across the UI, service, and CLI processes.
+
+    The lock is an OS-backed byte lock beside state.json, not a lock-file
+    existence check: Windows/POSIX release it automatically if a process
+    crashes. blocking=False raises PipelineBusy instead of waiting.
+    """
+    path = _state_path(cfg) + ".lock"
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    handle = open(path, "a+b")
+    locked = False
+    try:
+        # msvcrt.locking requires the locked byte range to exist.
+        handle.seek(0, os.SEEK_END)
+        if handle.tell() == 0:
+            handle.write(b"\0")
+            handle.flush()
+        while True:
+            try:
+                handle.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(handle.fileno(),
+                                fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except OSError as e:
+                busy = {errno.EACCES, errno.EAGAIN, errno.EDEADLK,
+                        getattr(errno, "EBUSY", errno.EAGAIN)}
+                if e.errno not in busy:
+                    raise
+                if not blocking:
+                    raise PipelineBusy(
+                        "a pipeline run is already in progress") from e
+                time.sleep(0.1)
+        yield
+    finally:
+        try:
+            if locked:
+                handle.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        finally:
+            handle.close()
 
 
 def save_state(cfg, state):
@@ -1234,14 +1320,17 @@ def main():
             "run 'python main.py --ui' to set your Steam API key")
 
     if args.reapply:
-        reapply(cfg, log)
+        with pipeline_lock(cfg):
+            reapply(cfg, log)
         return
     if args.fetch_all:
-        fetch_library(cfg, log, with_upscale=args.upscale)
+        with pipeline_lock(cfg):
+            fetch_library(cfg, log, with_upscale=args.upscale)
         return
     if args.once or args.appid or args.dry_run:
-        check_once(cfg, log, force=args.force, appid_override=args.appid,
-                   dry_run=args.dry_run)
+        with pipeline_lock(cfg):
+            check_once(cfg, log, force=args.force, appid_override=args.appid,
+                       dry_run=args.dry_run)
         return
 
     log("service started (Ctrl+C to stop); config reloads every cycle")
@@ -1255,31 +1344,34 @@ def main():
             interval = 30.0
         interval = max(5.0, min(interval, 24 * 3600))
         try:
-            st = load_state(cfg)
-            # the config UI (a separate process) can set pause_background in
-            # state.json to hold the deferred upscale/video drains right here
-            paused = bool(st.get("pause_background"))
-            # deferred Comfy upscales drain once the GPU is free; if they
-            # belong to the theme on screen right now, re-apply it so the
-            # crisp art replaces the fallback originals
-            done = ([] if paused
-                    else upscale.drain_comfy_queue(cfg, log, max_jobs=3))
-            hold = st.get("manual_hold")
-            current = (str(hold.get("identity"))
-                       if isinstance(hold, dict) and hold.get("identity")
-                       else str(st.get("last_cache_key") or ""))
-            if done and current and current in done:
-                log("comfy queue: re-theming the current game with its "
-                    "fresh upscales")
-                check_once(cfg, log, force=True)
-                time.sleep(interval)
-                continue
-            # live-wallpaper renders run in a background worker (a clip can
-            # take an hour) so this poller stays responsive
-            if not paused:
-                livewall.start_drain(cfg, log)
-            _livewall_rotation_tick(cfg, log)
-            check_once(cfg, log)
+            # The web UI uses this same OS lock. A forced UI regeneration and
+            # this poller therefore cannot race state.json, the art cache,
+            # theme application, or the deferred upscale drain.
+            with pipeline_lock(cfg):
+                st = load_state(cfg)
+                # the config UI (a separate process) can set pause_background
+                # in state.json to hold deferred upscale/video drains here
+                paused = bool(st.get("pause_background"))
+                # deferred Comfy upscales drain once the GPU is free; if they
+                # belong to the theme on screen right now, re-apply it so the
+                # crisp art replaces the fallback originals
+                done = ([] if paused
+                        else upscale.drain_comfy_queue(cfg, log, max_jobs=3))
+                hold = st.get("manual_hold")
+                current = (str(hold.get("identity"))
+                           if isinstance(hold, dict) and hold.get("identity")
+                           else str(st.get("last_cache_key") or ""))
+                if done and current and current in done:
+                    log("comfy queue: re-theming the current game with its "
+                        "fresh upscales")
+                    check_once(cfg, log, force=True)
+                else:
+                    # live-wallpaper renders run in a background worker (a
+                    # clip can take an hour) so this poller stays responsive
+                    if not paused:
+                        livewall.start_drain(cfg, log)
+                    _livewall_rotation_tick(cfg, log)
+                    check_once(cfg, log)
         except Exception as e:
             log(f"poll error: {e}")
         time.sleep(interval)

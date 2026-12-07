@@ -131,6 +131,97 @@ class TestAtomicStateWrite(unittest.TestCase):
             self.assertEqual(main.load_state(cfg),
                              {"manual_hold": {"identity": "440"}})
 
+    def test_concurrent_writers_never_share_a_temp_file(self):
+        with tempfile.TemporaryDirectory(dir=main.BASE_DIR) as tmp:
+            rel = os.path.relpath(tmp, main.BASE_DIR)
+            cfg = {"state_file": os.path.join(rel, "state.json")}
+            barrier = threading.Barrier(2)
+            real_dump = main.json.dump
+            real_replace = main.os.replace
+            replace_guard = threading.Lock()
+            injected = []
+            errors = []
+
+            class SimulatedWindowsReplaceError(PermissionError):
+                winerror = 5
+
+            def synchronized_dump(obj, f, **kw):
+                real_dump(obj, f, **kw)
+                barrier.wait(timeout=5)
+
+            def colliding_replace(src, dst):
+                # Windows occasionally returns WinError 5 when two unique
+                # temp files replace the same destination at once. Force that
+                # transient collision so the bounded retry is deterministic.
+                with replace_guard:
+                    should_fail = not injected
+                    injected.append(True)
+                if should_fail:
+                    raise SimulatedWindowsReplaceError(13, "Access is denied")
+                return real_replace(src, dst)
+
+            def write(i):
+                try:
+                    main.save_state(cfg, {"writer": i})
+                except BaseException as e:
+                    errors.append(e)
+
+            with (mock.patch.object(main.json, "dump", synchronized_dump),
+                  mock.patch.object(main.os, "replace", colliding_replace)):
+                threads = [threading.Thread(target=write, args=(i,))
+                           for i in (0, 1)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(timeout=10)
+            self.assertFalse(errors, errors)
+            self.assertFalse(any(t.is_alive() for t in threads))
+            # One injected failure plus both successful writes proves the
+            # failed replacement was retried rather than silently dropped.
+            self.assertGreaterEqual(len(injected), 3)
+            self.assertIn(main.load_state(cfg), ({"writer": 0}, {"writer": 1}))
+            self.assertFalse(any(n.endswith(".tmp") for n in os.listdir(tmp)))
+
+
+class TestPipelineFileLock(unittest.TestCase):
+    def test_lock_excludes_a_second_process_and_is_released_on_exit(self):
+        import subprocess
+        with tempfile.TemporaryDirectory(dir=main.BASE_DIR) as tmp:
+            rel = os.path.relpath(tmp, main.BASE_DIR)
+            cfg = {"state_file": os.path.join(rel, "state.json")}
+            ready = os.path.join(tmp, "ready")
+            code = (
+                "import sys, time\n"
+                f"sys.path.insert(0, {main.BASE_DIR!r})\n"
+                "import main\n"
+                f"cfg = {cfg!r}\n"
+                "with main.pipeline_lock(cfg):\n"
+                f"    open({ready!r}, 'w').write('locked')\n"
+                "    time.sleep(30)\n")
+            proc = subprocess.Popen(
+                [sys.executable, "-c", code],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                for _ in range(100):
+                    if os.path.exists(ready):
+                        break
+                    if proc.poll() is not None:
+                        self.fail(proc.stderr.read().decode(errors="replace"))
+                    __import__("time").sleep(0.05)
+                else:
+                    self.fail("child did not acquire the pipeline lock")
+                with self.assertRaises(main.PipelineBusy):
+                    with main.pipeline_lock(cfg, blocking=False):
+                        self.fail("second process acquired a held lock")
+            finally:
+                proc.terminate()
+                proc.communicate(timeout=10)
+            # OS locks are released with the process handle, not by deleting
+            # a sentinel file, so a crashed/killed worker cannot leave a stale
+            # lock that blocks every later run.
+            with main.pipeline_lock(cfg, blocking=False):
+                pass
+
 
 class TestRoleWhitelist(unittest.TestCase):
     """N4: monitors[].role becomes a path component (slides/<role>/) — only
@@ -403,6 +494,17 @@ class TestPipelineSingleFlight(UIServerFixture):
         finally:
             webui._PIPELINE_LOCK.release()
 
+    def test_run_now_rejected_while_service_holds_file_lock(self):
+        with tempfile.TemporaryDirectory(dir=main.BASE_DIR) as tmp:
+            rel = os.path.relpath(tmp, main.BASE_DIR)
+            cfg = {"state_file": os.path.join(rel, "state.json")}
+            with mock.patch.object(main, "load_config", lambda: cfg), \
+                    mock.patch.object(main, "check_once") as run:
+                with main.pipeline_lock(cfg):
+                    code, _ = self.req("/api/run-now", body={})
+                self.assertEqual(code, 409)
+                run.assert_not_called()
+
     def test_redo_rejected_while_pipeline_busy(self):
         self.assertTrue(webui._PIPELINE_LOCK.acquire(blocking=False))
         try:
@@ -485,6 +587,26 @@ class TestConfigFileMode(unittest.TestCase):
                 webui.save_config({"steam_api_key": "k"})
             if os.name == "posix":
                 self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+            elif os.name == "nt":
+                import ntsecuritycon
+                import win32api
+                import win32con
+                import win32security
+                token = win32security.OpenProcessToken(
+                    win32api.GetCurrentProcess(), win32con.TOKEN_QUERY)
+                try:
+                    user_sid = win32security.GetTokenInformation(
+                        token, win32security.TokenUser)[0]
+                finally:
+                    token.Close()
+                descriptor = win32security.GetFileSecurity(
+                    path, win32security.DACL_SECURITY_INFORMATION)
+                dacl = descriptor.GetSecurityDescriptorDacl()
+                self.assertEqual(dacl.GetAceCount(), 1)
+                (ace_type, _flags), access, sid = dacl.GetAce(0)
+                self.assertEqual(ace_type, win32security.ACCESS_ALLOWED_ACE_TYPE)
+                self.assertEqual(access, ntsecuritycon.FILE_ALL_ACCESS)
+                self.assertEqual(sid, user_sid)
             with open(path, encoding="utf-8") as f:
                 self.assertEqual(json.load(f)["steam_api_key"], "k")
 
