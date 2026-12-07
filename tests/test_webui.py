@@ -4,9 +4,12 @@ throws hostile requests at it.
 Run from the repo root:  python -m unittest discover -s tests -v
 """
 
+import base64
 import json
 import os
+import socket
 import sys
+import tempfile
 import threading
 import unittest
 import urllib.error
@@ -22,6 +25,9 @@ import webui  # noqa: E402
 class ServerFixture(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        # Keep tests independent of the developer's live LAN setting.
+        cls.config_patch = mock.patch.object(webui, "load_config", lambda: {})
+        cls.config_patch.start()
         cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), webui.Handler)
         cls.port = cls.httpd.server_address[1]
         threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
@@ -29,9 +35,11 @@ class ServerFixture(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.httpd.shutdown()
+        cls.httpd.server_close()
+        cls.config_patch.stop()
 
     def req(self, path, method="GET", host=None, origin=None, fetchsite=None,
-            body=None, raw=None):
+            body=None, raw=None, auth=None):
         host = host or f"127.0.0.1:{self.port}"
         r = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}",
                                    method=method)
@@ -40,6 +48,9 @@ class ServerFixture(unittest.TestCase):
             r.add_header("Origin", origin)
         if fetchsite:
             r.add_header("Sec-Fetch-Site", fetchsite)
+        if auth:
+            token = base64.b64encode(f"{auth[0]}:{auth[1]}".encode()).decode()
+            r.add_header("Authorization", f"Basic {token}")
         data = raw if raw is not None else (
             json.dumps(body).encode() if body is not None else None)
         if data:
@@ -91,6 +102,169 @@ class TestLocalOnlyGuard(ServerFixture):
         self.assertEqual(self.req("/api/config", "POST",
                                   origin=f"http://127.0.0.1:{self.port}",
                                   body={"cache_dir": "../../Windows"}), 400)
+
+
+class TestLANAccess(ServerFixture):
+    def setUp(self):
+        self.password = "a long test passphrase"
+        self.auth = ("admin", self.password)
+        self.cfg = {"lan": {"enabled": True, "username": "admin",
+                            "password_hash": webui._hash_password(self.password)}}
+        self.host = f"192.168.1.50:{self.port}"
+        with webui._AUTH_CACHE_LOCK:
+            webui._AUTH_CACHE.clear()
+
+    def test_credential_required_for_local_and_lan_requests(self):
+        with mock.patch.object(webui, "load_config", lambda: self.cfg):
+            self.assertEqual(self.req("/api/config"), 401)
+            self.assertEqual(self.req("/api/config", host=self.host), 401)
+            self.assertEqual(self.req("/api/config", host=self.host,
+                                      auth=("admin", "wrong password")), 401)
+            self.assertEqual(self.req("/api/config", host=self.host,
+                                      auth=("wrong", self.password)), 401)
+            self.assertEqual(self.req("/api/config", host=self.host,
+                                      auth=self.auth), 200)
+
+    def test_lan_host_allowlist_and_rebinding_defense(self):
+        machine = socket.gethostname()
+        with mock.patch.object(webui, "load_config", lambda: self.cfg):
+            for host in (self.host, f"{machine}:{self.port}",
+                         f"{machine}.local:{self.port}"):
+                self.assertEqual(self.req("/api/config", host=host,
+                                          auth=self.auth), 200, host)
+            for host in ("evil.com", "192.168.1.50.evil.com",
+                         "169.254.1.1", "8.8.8.8"):
+                self.assertEqual(self.req("/api/config", host=host,
+                                          auth=self.auth), 403, host)
+
+    def test_private_host_still_rejected_when_lan_disabled(self):
+        disabled = {"lan": {"enabled": False,
+                            "password_hash": self.cfg["lan"]["password_hash"]}}
+        with mock.patch.object(webui, "load_config", lambda: disabled):
+            self.assertEqual(self.req("/api/config", host=self.host,
+                                      auth=self.auth), 403)
+
+    def test_lan_origin_must_match_requested_host(self):
+        with mock.patch.object(webui, "load_config", lambda: self.cfg):
+            # Reaches config validation (400), rather than the request guard.
+            self.assertEqual(self.req(
+                "/api/config", "POST", host=self.host,
+                origin=f"http://{self.host}", auth=self.auth,
+                body={"cache_dir": "../../Windows"}), 400)
+            self.assertEqual(self.req(
+                "/api/config", "POST", host=self.host,
+                origin=f"http://192.168.1.51:{self.port}", auth=self.auth,
+                body={"cache_dir": "../../Windows"}), 403)
+
+    def test_successful_verification_is_cached(self):
+        with mock.patch.object(webui, "load_config", lambda: self.cfg), \
+                mock.patch.object(webui, "_verify_password",
+                                  wraps=webui._verify_password) as verify:
+            self.assertEqual(self.req("/api/config", host=self.host,
+                                      auth=self.auth), 200)
+            self.assertEqual(self.req("/api/config", host=self.host,
+                                      auth=self.auth), 200)
+            self.assertEqual(verify.call_count, 1)
+
+    def test_password_change_invalidates_cached_verification(self):
+        new_password = "a different long passphrase"
+        with mock.patch.object(webui, "load_config", lambda: self.cfg):
+            self.assertEqual(self.req("/api/config", host=self.host,
+                                      auth=self.auth), 200)
+            self.cfg["lan"]["password_hash"] = webui._hash_password(new_password)
+            self.assertEqual(self.req("/api/config", host=self.host,
+                                      auth=self.auth), 401)
+            self.assertEqual(self.req("/api/config", host=self.host,
+                                      auth=("admin", new_password)), 200)
+
+    def test_enable_takes_effect_after_restart(self):
+        # A running loopback server must not demand the new credential from
+        # the same Save & apply flow before it can actually listen on the LAN.
+        self.httpd.lan_mode = False
+        try:
+            with mock.patch.object(webui, "load_config", lambda: self.cfg):
+                self.assertEqual(self.req("/api/config"), 200)
+                self.assertEqual(self.req("/api/config", host=self.host,
+                                          auth=self.auth), 403)
+        finally:
+            del self.httpd.lan_mode
+
+
+class TestLANConfig(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.tmp.name, "config.json")
+        self.patch = mock.patch.object(webui, "CONFIG_PATH", self.path)
+        self.patch.start()
+
+    def tearDown(self):
+        self.patch.stop()
+        self.tmp.cleanup()
+
+    def test_password_hash_verifies_and_rejects_tampering(self):
+        encoded = webui._hash_password("a long test passphrase")
+        self.assertTrue(webui._verify_password("a long test passphrase", encoded))
+        self.assertFalse(webui._verify_password("wrong", encoded))
+        self.assertFalse(webui._verify_password("a long test passphrase",
+                                                encoded[:-2] + "xx"))
+        self.assertFalse(webui._verify_password("a long test passphrase", "junk"))
+
+    def test_enable_requires_a_password(self):
+        with self.assertRaisesRegex(ValueError, "set a LAN password"):
+            webui.save_config({"lan": {"enabled": True, "username": "admin"}})
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_hash_is_hidden_and_blank_password_preserves_it(self):
+        password = "a long test passphrase"
+        result = webui.save_config({"steam_api_key": "secret",
+                                    "lan": {"enabled": True, "username": "admin",
+                                            "password": password}})
+        self.assertTrue(result["lan_restart_required"])
+        with open(self.path, encoding="utf-8") as handle:
+            text = handle.read()
+        self.assertNotIn(password, text)
+        saved = json.loads(text)
+        stored_hash = saved["lan"]["password_hash"]
+        self.assertTrue(webui._verify_password(password, stored_hash))
+        public = webui._public_config(saved)
+        self.assertNotIn("password_hash", public["lan"])
+        self.assertNotIn("password", public["lan"])
+        self.assertTrue(public["lan"]["password_set"])
+        result = webui.save_config(public)
+        self.assertFalse(result["lan_restart_required"])
+        with open(self.path, encoding="utf-8") as handle:
+            self.assertEqual(json.load(handle)["lan"]["password_hash"], stored_hash)
+
+    def test_invalid_credential_fields_rejected(self):
+        for lan in ({"enabled": True, "password": "short"},
+                    {"enabled": "true", "password": "a long test passphrase"},
+                    {"enabled": True, "username": "bad:name",
+                     "password": "a long test passphrase"},
+                    {"enabled": True, "username": [],
+                     "password": "a long test passphrase"},
+                    {"enabled": True, "username": "admin", "password": []}):
+            with self.subTest(lan=lan), self.assertRaises(ValueError):
+                webui.save_config({"lan": lan})
+
+
+class TestServeBinding(unittest.TestCase):
+    def test_bind_address_requires_enabled_valid_credential(self):
+        valid = {"lan": {"enabled": True, "username": "admin",
+                         "password_hash": webui._hash_password(
+                             "a long test passphrase")}}
+        for cfg, expected, lan_mode in (
+                ({}, "127.0.0.1", False),
+                ({"lan": {"enabled": True}}, "127.0.0.1", False),
+                (valid, "0.0.0.0", True)):
+            with self.subTest(expected=expected, lan_mode=lan_mode), \
+                    mock.patch.object(webui, "load_config", lambda: cfg), \
+                    mock.patch.object(webui, "ThreadingHTTPServer") as constructor:
+                server = constructor.return_value
+                server.serve_forever.side_effect = KeyboardInterrupt
+                webui.serve(open_browser=False)
+                constructor.assert_called_once_with((expected, 8765), webui.Handler)
+                self.assertEqual(server.lan_mode, lan_mode)
+                server.server_close.assert_called_once_with()
 
 
 class TestBodyValidation(ServerFixture):

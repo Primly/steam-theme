@@ -1,6 +1,7 @@
 """Browser-based configuration UI.
 
-Zero-dependency (stdlib http.server), bound to localhost only.
+Zero-dependency (stdlib http.server), bound to localhost by default. Optional
+credential-protected LAN access is configured under General → LAN web access.
   python main.py --ui        -> http://127.0.0.1:8765
 
 API:
@@ -36,8 +37,15 @@ API:
   POST /api/background-clear             discard queued upscale/video jobs
 """
 
+import base64
+import binascii
+import hashlib
+import hmac
+import ipaddress
 import json
 import os
+import secrets
+import socket
 import sys
 import threading
 import time
@@ -57,6 +65,15 @@ MAX_BODY_BYTES = 256 * 1024          # config JSON is a few KB; cap abuse
 MAX_LOG_LINES = 1000
 REDO_MODES = {"reapply", "regenerate", "refetch"}
 LOCAL_HOSTNAMES = {"127.0.0.1", "localhost", "::1", "[::1]"}
+LAN_NETWORKS = tuple(ipaddress.ip_network(n) for n in
+                     ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+                      "fc00::/7"))
+LAN_USERNAME_DEFAULT = "admin"
+LAN_PASSWORD_MIN = 12
+PBKDF2_ITERATIONS = 600_000
+AUTH_CACHE_SECONDS = 300
+_AUTH_CACHE = {}
+_AUTH_CACHE_LOCK = threading.Lock()
 # Fast same-process rejection plus the OS-backed cross-process lock from
 # main.pipeline_lock. Both UI jobs and the background poller use the latter,
 # so they cannot race state.json, slides/, the cache, or theme application.
@@ -111,6 +128,99 @@ def load_config():
         return json.load(f)
 
 
+def _lan_settings(cfg):
+    raw = cfg.get("lan") if isinstance(cfg, dict) else {}
+    if not isinstance(raw, dict):
+        raw = {}
+    username = raw.get("username")
+    password_hash = raw.get("password_hash")
+    return {
+        "enabled": raw.get("enabled") is True,
+        "username": (username.strip() if isinstance(username, str)
+                     else LAN_USERNAME_DEFAULT),
+        "password_hash": password_hash if isinstance(password_hash, str) else "",
+    }
+
+
+def _valid_lan_username(username):
+    return (isinstance(username, str) and 1 <= len(username) <= 64
+            and ":" not in username
+            and not any(ord(c) < 32 or ord(c) == 127 for c in username))
+
+
+def _password_parts(encoded):
+    """Parse our versioned password format; never trust unbounded parameters."""
+    try:
+        algorithm, iterations, salt, digest = encoded.split("$")
+        if algorithm != "pbkdf2_sha256" or int(iterations) != PBKDF2_ITERATIONS:
+            return None
+        salt = base64.b64decode(salt, validate=True)
+        digest = base64.b64decode(digest, validate=True)
+    except (AttributeError, ValueError, TypeError, binascii.Error):
+        return None
+    if len(salt) != 16 or len(digest) != 32:
+        return None
+    return salt, digest
+
+
+def _hash_password(password):
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt,
+                                 PBKDF2_ITERATIONS)
+    encode = lambda b: base64.b64encode(b).decode("ascii")
+    return (f"pbkdf2_sha256${PBKDF2_ITERATIONS}${encode(salt)}$"
+            f"{encode(digest)}")
+
+
+def _verify_password(password, encoded):
+    parts = _password_parts(encoded)
+    if parts is None:
+        return False
+    salt, expected = parts
+    actual = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt,
+                                 PBKDF2_ITERATIONS)
+    return hmac.compare_digest(actual, expected)
+
+
+def _lan_ready(settings):
+    return (_valid_lan_username(settings["username"])
+            and _password_parts(settings["password_hash"]) is not None)
+
+
+def _public_config(cfg):
+    """Config for the browser: never expose the reusable password hash."""
+    out = dict(cfg)
+    lan = _lan_settings(cfg)
+    out["lan"] = {"enabled": lan["enabled"], "username": lan["username"],
+                  "password_set": _password_parts(lan["password_hash"]) is not None}
+    return out
+
+
+def _host_allowed(value, lan_enabled):
+    """Allow loopback, or only direct LAN IPs/this machine's name in LAN mode."""
+    try:
+        parsed = urlparse(value if "://" in value else f"//{value}")
+        if parsed.username is not None or parsed.password is not None:
+            return False
+        hostname = (parsed.hostname or "").lower().rstrip(".")
+        parsed.port  # validate a supplied port even when the caller ignores it
+    except (ValueError, UnicodeError):
+        return False
+    if hostname in {h.rstrip(".") for h in LOCAL_HOSTNAMES}:
+        return True
+    if not lan_enabled or not hostname:
+        return False
+    machine = socket.gethostname().lower().rstrip(".")
+    if machine and hostname in {machine, machine + ".local"}:
+        return True
+    try:
+        address = ipaddress.ip_address(hostname)
+    except ValueError:
+        return False  # arbitrary DNS names remain a rebinding risk
+    return any(address in network for network in LAN_NETWORKS
+               if address.version == network.version)
+
+
 def _secure_config_file(path):
     """Restrict config.json to the current OS user before it is installed.
 
@@ -160,10 +270,47 @@ def save_config(cfg):
                 app.safe_join(BASE_DIR, val)
             except ValueError:
                 raise ValueError(f"{key!r} must be a path inside the app folder")
+
+    old = (_lan_settings(load_config()) if os.path.exists(CONFIG_PATH)
+           else _lan_settings({}))
+    raw_lan = cfg.get("lan")
+    if raw_lan is None:
+        lan = old
+    else:
+        if not isinstance(raw_lan, dict):
+            raise ValueError("lan must be a JSON object")
+        enabled = raw_lan.get("enabled", False)
+        if not isinstance(enabled, bool):
+            raise ValueError("lan.enabled must be true or false")
+        username = raw_lan.get("username", LAN_USERNAME_DEFAULT)
+        if not isinstance(username, str):
+            raise ValueError("lan.username must be a string")
+        lan = _lan_settings({"lan": {"enabled": enabled,
+                                    "username": username}})
+        new_password = raw_lan.get("password", "")
+        if not isinstance(new_password, str):
+            raise ValueError("lan.password must be a string")
+        if new_password:
+            if (len(new_password) < LAN_PASSWORD_MIN or len(new_password) > 256
+                    or not new_password.strip()):
+                raise ValueError(
+                    f"LAN password must be {LAN_PASSWORD_MIN}–256 characters")
+            lan["password_hash"] = _hash_password(new_password)
+        else:
+            # The browser never receives the old hash. Blank means unchanged.
+            lan["password_hash"] = old["password_hash"]
+    if not _valid_lan_username(lan["username"]):
+        raise ValueError("LAN username must be 1–64 characters and contain no colon")
+    if lan["enabled"] and not _lan_ready(lan):
+        raise ValueError("set a LAN password before enabling LAN access")
+
+    cfg = dict(cfg)
+    cfg["lan"] = lan
     # config.json holds every API key: private temp file, owner-only ACL/mode,
     # then an atomic replacement that concurrent readers never see partially.
     app._atomic_json_write(CONFIG_PATH, cfg,
                            before_replace=_secure_config_file)
+    return {"lan_restart_required": old["enabled"] != lan["enabled"]}
 
 
 # ------------------------------------------------------------------- testers
@@ -472,13 +619,16 @@ class Handler(BaseHTTPRequestHandler):
     # thread forever (the size cap alone doesn't help — the block is in read)
     timeout = 15
 
-    def _send(self, code, obj=None, content_type="application/json", raw=None):
+    def _send(self, code, obj=None, content_type="application/json", raw=None,
+              extra_headers=None):
         body = raw if raw is not None else json.dumps(obj).encode()
         self.send_response(code)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        for name, value in (extra_headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
 
@@ -513,52 +663,123 @@ class Handler(BaseHTTPRequestHandler):
             # encoding; RecursionError: pathologically nested JSON
             return None
 
-    def _local_only(self):
-        """DNS-rebinding / CSRF guard. The server holds every API key in
-        config.json and can trigger file writes, so it must only answer
-        genuinely-local requests:
-          - Host must be 127.0.0.1/localhost/::1 (blocks DNS-rebinding,
-            where an attacker domain resolves to 127.0.0.1 and would
-            otherwise be same-origin with this server)
-          - Origin, when present, must be EXACTLY this server's origin.
-            A merely-local origin is not enough: other localhost apps
-            (dev servers, LM Studio, SignalRGB, ...) could serve a
-            compromised page that POSTs cross-port — simple requests
-            don't need CORS to *send*, only to read
-          - Sec-Fetch-Site: cross-site is rejected outright
+    def _lan_active(self, cfg):
+        settings = _lan_settings(cfg)
+        active = settings["enabled"] and _lan_ready(settings)
+        # The listen address changes only at process startup. Until then, a
+        # newly-enabled credential is not demanded from the local Save & apply
+        # request; disabling still closes LAN access immediately in the guard.
+        mode = getattr(self.server, "lan_mode", None)
+        return active if mode is None else bool(mode and active)
+
+    def _local_only(self, cfg=None):
+        """DNS-rebinding / CSRF guard for both loopback and optional LAN mode.
+
+        Host is loopback-only by default. LAN mode additionally accepts direct
+        RFC1918/ULA addresses and this machine's hostname, never arbitrary DNS
+        names. Origin must be the exact HTTP origin being requested, which also
+        stops compromised apps on other local/LAN ports from POSTing here.
         """
+        cfg = load_config() if cfg is None else cfg
         port = self.server.server_address[1]
-        own_origins = {f"http://127.0.0.1:{port}", f"http://localhost:{port}",
-                       f"http://[::1]:{port}"}
-
-        def host_ok(value):
-            # Host headers are bare 'name:port'; Origin includes a scheme
-            parsed = urlparse(value if "://" in value else f"//{value}")
-            return (parsed.hostname or "").lower() in LOCAL_HOSTNAMES
-
-        if not host_ok(self.headers.get("Host", "")):
+        host_value = self.headers.get("Host", "")
+        if not _host_allowed(host_value, self._lan_active(cfg)):
             return False
+        try:
+            host = urlparse(f"//{host_value}")
+            if (host.path or host.query or host.fragment
+                    or (host.port or 80) != port):
+                return False
+            hostname = (host.hostname or "").lower().rstrip(".")
+        except (ValueError, UnicodeError):
+            return False
+
         origin = self.headers.get("Origin")
-        if origin and origin not in own_origins:
-            return False
+        if origin:
+            try:
+                parsed = urlparse(origin)
+                origin_host = (parsed.hostname or "").lower().rstrip(".")
+                if (parsed.scheme.lower() != "http"
+                        or parsed.username is not None
+                        or parsed.password is not None or parsed.path
+                        or parsed.query or parsed.fragment
+                        or (parsed.port or 80) != port
+                        or origin_host != hostname):
+                    return False
+            except (ValueError, UnicodeError):
+                return False
         if (self.headers.get("Sec-Fetch-Site") or "").lower() == "cross-site":
             return False
         return True
+
+    def _authenticated(self, cfg=None):
+        cfg = load_config() if cfg is None else cfg
+        if not self._lan_active(cfg):
+            return True
+        settings = _lan_settings(cfg)
+        authorization = self.headers.get("Authorization", "")
+        cache_material = (authorization.encode("utf-8", "replace") + b"\0"
+                          + settings["username"].encode("utf-8") + b"\0"
+                          + settings["password_hash"].encode("ascii", "replace"))
+        cache_key = hashlib.sha256(cache_material).digest()
+        now = time.monotonic()
+        with _AUTH_CACHE_LOCK:
+            if _AUTH_CACHE.get(cache_key, 0) > now:
+                return True
+            _AUTH_CACHE.pop(cache_key, None)
+
+        try:
+            scheme, separator, token = authorization.partition(" ")
+            if scheme.lower() != "basic" or not separator:
+                return False
+            decoded = base64.b64decode(token, validate=True).decode("utf-8")
+            username, separator, password = decoded.partition(":")
+            if not separator:
+                return False
+        except (ValueError, UnicodeError, binascii.Error):
+            return False
+        user_ok = hmac.compare_digest(username.encode("utf-8"),
+                                      settings["username"].encode("utf-8"))
+        password_ok = _verify_password(password, settings["password_hash"])
+        if not (user_ok and password_ok):
+            return False
+
+        # Browsers send Basic credentials on every image/API request. Cache a
+        # digest of the verified header briefly instead of running PBKDF2 for
+        # every thumbnail. Changing username/password produces a different key.
+        with _AUTH_CACHE_LOCK:
+            expired = [key for key, expiry in _AUTH_CACHE.items() if expiry <= now]
+            for key in expired:
+                _AUTH_CACHE.pop(key, None)
+            if len(_AUTH_CACHE) >= 16:
+                _AUTH_CACHE.pop(min(_AUTH_CACHE, key=_AUTH_CACHE.get), None)
+            _AUTH_CACHE[cache_key] = now + AUTH_CACHE_SECONDS
+        return True
+
+    def _auth_challenge(self):
+        self.close_connection = True
+        self._send(401, {"ok": False, "error": "authentication required"},
+                   extra_headers={"WWW-Authenticate":
+                                  'Basic realm="Steam Theme", charset="UTF-8"'})
 
     def log_message(self, *a):
         pass  # quiet
 
     # ---- GET
     def do_GET(self):
-        if not self._local_only():
-            self._send(403, {"error": "forbidden: local requests only"})
+        cfg = load_config()
+        if not self._local_only(cfg):
+            self._send(403, {"error": "forbidden: invalid host or origin"})
+            return
+        if not self._authenticated(cfg):
+            self._auth_challenge()
             return
         path = self.path.split("?")[0]
         if path == "/":
             with open(HTML_PATH, "rb") as f:
                 self._send(200, content_type="text/html; charset=utf-8", raw=f.read())
         elif path == "/api/config":
-            self._send(200, load_config())
+            self._send(200, _public_config(cfg))
         elif path == "/api/monitors":
             try:
                 import main as app
@@ -575,6 +796,8 @@ class Handler(BaseHTTPRequestHandler):
             state = app.load_state(cfg)
             state["version"] = app.__version__
             state["platform"] = sys.platform
+            state["lan_enabled"] = _lan_settings(cfg)["enabled"]
+            state["lan_listening"] = self._lan_active(cfg)
             state["theme_name"] = None
             cache_key = str(state.get("last_cache_key")
                             or state.get("last_appid") or "")
@@ -684,8 +907,12 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- POST
     def do_POST(self):
-        if not self._local_only():
-            self._send(403, {"error": "forbidden: local requests only"})
+        cfg = load_config()
+        if not self._local_only(cfg):
+            self._send(403, {"error": "forbidden: invalid host or origin"})
+            return
+        if not self._authenticated(cfg):
+            self._auth_challenge()
             return
         path = self.path.split("?")[0]
         body = self._body()
@@ -694,8 +921,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/config":
             try:
-                save_config(body)
-                self._send(200, {"ok": True})
+                result = save_config(body)
+                self._send(200, {"ok": True, **result})
             except Exception as e:
                 self._send(400, {"ok": False, "error": str(e)})
         elif path.startswith("/api/test/"):
@@ -1054,16 +1281,27 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def serve(port=8765, open_browser=True):
-    addr = ("127.0.0.1", port)
+    settings = _lan_settings(load_config())
+    lan_mode = settings["enabled"] and _lan_ready(settings)
+    if settings["enabled"] and not lan_mode:
+        print("LAN access is enabled but its credential is invalid; "
+              "staying on localhost")
+    addr = ("0.0.0.0" if lan_mode else "127.0.0.1", port)
     httpd = ThreadingHTTPServer(addr, Handler)
-    url = f"http://{addr[0]}:{addr[1]}"
+    httpd.lan_mode = lan_mode
+    url = f"http://127.0.0.1:{port}"
     print(f"config UI at {url} (Ctrl+C to stop)")
+    if lan_mode:
+        print(f"LAN UI: http://{socket.gethostname()}:{port} "
+              "(or this PC's private IP; credential required)")
     if open_browser:
         webbrowser.open(url)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         pass
+    finally:
+        httpd.server_close()
 
 
 if __name__ == "__main__":

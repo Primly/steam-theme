@@ -4,7 +4,7 @@ This document explains how the app works, maps every module, and records the
 decisions and recent changes so another engineer (or another agent in a
 different harness) can pick up and keep improving it with minimal ramp-up.
 
-Current version: **1.12.6**
+Current version: **1.13.0**
 
 ---
 
@@ -262,9 +262,20 @@ app directory by `save_config` + `cfg_path` / `safe_join`.
 
 ## 7. Security model
 
-- The web server binds **127.0.0.1 only** and enforces a **DNS-rebinding +
-  CSRF guard** (`_local_only`: hostname allow-list, exact-Origin match,
-  `Sec-Fetch-Site` rejection). It holds every API key, so this is load-bearing.
+- The web server binds **127.0.0.1 by default**. Optional `lan.enabled` mode
+  binds all IPv4 interfaces only when a valid stored credential exists, and
+  requires HTTP Basic Auth on every UI/API/art request. `save_config` stores
+  only a PBKDF2-HMAC-SHA256 hash (600,000 iterations); `_public_config` omits
+  the hash and the browser's blank password preserves it. Successful auth is
+  cached by a digest tied to the current credential for five minutes, avoiding
+  expensive hashing for every thumbnail.
+- The **DNS-rebinding + CSRF guard** (`_local_only`) remains active in both
+  modes: loopback names plus, only in active LAN mode, RFC1918/ULA addresses
+  and the current machine's hostname/`.local` name. Arbitrary DNS names are
+  rejected; Origin must exactly match the requested HTTP host and port, and
+  `Sec-Fetch-Site: cross-site` is refused. This protects every API key and
+  control exposed by the full UI. HTTP Basic Auth is documented as trusted-LAN
+  only, not internet-safe TLS.
 - **Path traversal**: `safe_join`/`cfg_path` use `realpath` to confine every
   path-derived read, including symlink escapes; theme keys and monitor roles
   are whitelisted before becoming path components.
@@ -291,10 +302,11 @@ app directory by `save_config` + `cfg_path` / `safe_join`.
 
 ## 8. Testing
 
-- `python -m unittest discover -s tests` (stdlib only; ~311 tests).
+- `python -m unittest discover -s tests` (stdlib only; 323 tests).
 - Covers path sandboxing, palette math, Steam parsing, art caching, the
   regenerate/upscale passes, live-wallpaper graph conversion, and the web UI
-  (incl. the local-only guard).
+  (including loopback/LAN binding, password hashing, Basic Auth, Host/Origin
+  allow-lists, authentication caching, and rebinding/CSRF guards).
 - CI runs the matrix **Windows + Linux** (`python-version: 3.13`), does a
   `py_compile` of every module, then the unit tests.
 
@@ -455,6 +467,26 @@ No behavior changed; all fixes are defensive.
   `widgets_values_named` and the `widgets_values` array ComfyUI reads, walking
   top-level nodes and subgraph contents (`<instance>_<node>` ids). Called from
   `livewall.generate` and `upscale._comfy` after `workflow_meta`.
+
+### 1.13.0 — optional authenticated LAN UI
+
+- `webui.serve` selects `127.0.0.1` or `0.0.0.0` at startup. The server records
+  that startup mode as `lan_mode`; enabling a credential in a running loopback
+  process does not break its own Save & apply request, while disabling LAN
+  closes remote access through the request guard immediately. A restart applies
+  the actual listen-address change.
+- `lan` config contains only `enabled`, `username`, and `password_hash`.
+  `save_config` enforces credential strength/readiness and converts the
+  transient browser `password` to a versioned PBKDF2 hash. `_public_config`
+  exposes only `password_set`, never the hash.
+- `Handler._authenticated` checks Basic Auth with constant-time username and
+  derived-hash comparisons. A five-minute bounded in-memory success cache,
+  keyed by the authorization header plus current credential settings, avoids
+  PBKDF2 work for every gallery image and invalidates on credential changes.
+- `_host_allowed` and `_local_only` accept private IP literals and the current
+  PC's hostname only in active LAN mode. They retain exact same-origin/port
+  validation and reject arbitrary DNS names, cross-site requests, and malformed
+  host/origin values.
 
 ### 1.12.6 — merged hardening + true cross-process locking
 

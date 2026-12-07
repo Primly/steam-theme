@@ -7,6 +7,11 @@
 
   "poll_interval_seconds": 30,
   "now_playing": true,
+  "lan": {
+    "enabled": false,
+    "username": "admin",
+    "password_hash": ""
+  },
   "custom_games": [
     { "process": "game.exe", "appid": 0, "name": "Example — delete me" }
   ],

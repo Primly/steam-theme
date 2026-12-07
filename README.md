@@ -10,7 +10,7 @@ artwork and named by AI. Play a game, and your whole PC reskins itself.
 [![CI](https://github.com/Primly/steam-theme/actions/workflows/ci.yml/badge.svg)](https://github.com/Primly/steam-theme/actions/workflows/ci.yml)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%28KDE%20Plasma%206%29-blue)](https://github.com/Primly/steam-theme)
 [![Python](https://img.shields.io/badge/python-3.10%2B-3776ab)](https://www.python.org/)
-[![Version](https://img.shields.io/badge/version-1.12.6-66c0f4)](https://github.com/Primly/steam-theme/releases)
+[![Version](https://img.shields.io/badge/version-1.13.0-66c0f4)](https://github.com/Primly/steam-theme/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 ---
@@ -290,12 +290,13 @@ the hero, so wordmarks stay crisp instead of being zoomed and cropped.
 
 ## ⚙️ Configuration
 
-`python main.py --ui` serves <http://127.0.0.1:8765> (localhost only). The
-page is laid out as a **left sidebar with one tab per section**:
+`python main.py --ui` serves <http://127.0.0.1:8765> (localhost only by
+default; optional authenticated LAN access is below). The page is laid out as
+a **left sidebar with one tab per section**:
 
 | Section | What it controls |
 |---|---|
-| **General** | dark/light preference, palette style, hero artwork (pick/rotate), poll interval, excluded app IDs, *now playing* toggle |
+| **General** | dark/light preference, palette style, hero artwork (pick/rotate), poll interval, excluded app IDs, *now playing* toggle, credential-protected LAN web access |
 | **Non-Steam games** | process watch list (Epic/GOG/emulators) |
 | **Steam** | API key, auto-detected SteamID64, live test |
 | **Artwork sources** | SteamGridDB / wallhaven keys, live test |
@@ -310,8 +311,32 @@ page is laid out as a **left sidebar with one tab per section**:
 | **Theme gallery** | thumbnails of every cached game — themed entries re-apply instantly, art-only entries show as *not themed yet* and generate from their cached art |
 | **Activity log** | live tail of what the service is doing |
 
+### LAN web access (optional)
+
+The full config UI can be opened from another PC on a trusted LAN:
+
+1. On the Steam Theme PC, open **General → LAN web access**.
+2. Enable it, choose a username, and enter a **12–256 character password**.
+   Only a PBKDF2-HMAC-SHA256 hash is stored; a blank password on later saves
+   keeps the existing credential.
+3. Save, then restart the UI listener:
+   - Windows: `schtasks /End /TN SteamThemeUI`, then
+     `schtasks /Run /TN SteamThemeUI`.
+   - Linux: `systemctl --user restart steam-theme-ui`.
+4. If Windows Firewall prompts, allow Python on **Private** networks only.
+5. On the other PC, open `http://THIS-PC-NAME-OR-PRIVATE-IP:8765` and enter
+   the credential. For example: `http://192.168.1.50:8765`.
+
+This exposes the **full authenticated UI**, including settings, API keys, and
+theme controls. It uses HTTP Basic Authentication, not TLS: use it only on a
+trusted LAN and **never port-forward it to the internet**. Disabling LAN access
+blocks remote requests immediately; restarting the UI also rebinds it to
+localhost. Direct private IPs and the host PC's name are accepted; arbitrary
+DNS names remain blocked to prevent rebinding.
+
 The background service **re-reads config.json every cycle** — saving in the
-UI takes effect without restarts.
+UI takes effect without restarts. Only changing the LAN listen mode requires
+the UI restart described above.
 
 <details>
 <summary><strong>config.json reference</strong> (all keys, with defaults)</summary>
@@ -324,6 +349,7 @@ UI takes effect without restarts.
 | `wallhaven_api_key` | `""` | Optional wallhaven fallback key |
 | `poll_interval_seconds` | `30` | How often to check what's playing |
 | `now_playing` | `true` | Theme a game the moment it launches |
+| `lan.enabled` / `username` / `password_hash` | `false` / `"admin"` / `""` | Optional full-UI LAN access; the UI writes a PBKDF2 hash, never the plaintext password. A valid credential is required before enabling |
 | `custom_games` | `[]` | Non-Steam process watch list |
 | `exclude_appids` | `[431960]` | Never theme these (Wallpaper Engine etc.) |
 | `appearance_preference` | `"dark"` | `dark` / `light` / `auto` (from art luminance) |
@@ -737,16 +763,20 @@ Everything the app writes stays inside its own folder:
 
 ## 🔒 Privacy & security
 
-- **Your keys stay local.** `config.json` holds your Steam / SteamGridDB /
-  Topaz / AI keys. It is gitignored and is never transmitted anywhere except
-  to the service each key belongs to. Saving restricts it to the current user
-  (`0600` on POSIX; a protected, current-user-only DACL on Windows). Only the
-  placeholder `config.example.json` is committed.
-- **The config UI is localhost-only.** It binds to `127.0.0.1` and verifies
-  the `Host`/`Origin` headers on every request — this blocks DNS-rebinding
-  and cross-site (CSRF) requests from web pages, including pages served by
-  *other localhost apps* (dev servers, LM Studio, SignalRGB, …), since
-  `Origin` must match the server's own origin exactly.
+- **Your config file stays on the host.** `config.json` holds your Steam /
+  SteamGridDB / Topaz / AI keys. It is gitignored, and saving restricts it to
+  the current user (`0600` on POSIX; a protected, current-user-only DACL on
+  Windows). Only the placeholder `config.example.json` is committed. The local
+  UI can read these keys; enabling the full LAN UI also makes them available
+  to authenticated LAN users, so share the credential only with trusted people.
+- **The config UI is localhost-only by default.** It binds to `127.0.0.1`
+  unless LAN access is explicitly enabled with a valid credential. Every
+  request passes `Host`/`Origin` and `Sec-Fetch-Site` checks, blocking
+  DNS-rebinding and cross-site/cross-port requests. LAN mode requires HTTP
+  Basic Authentication; passwords are stored as PBKDF2-HMAC-SHA256 hashes and
+  successful verification is cached in memory for five minutes so gallery
+  images do not each trigger an expensive hash. The config API never returns
+  the password hash. Basic Auth over HTTP is for trusted LANs only.
 - **Config-supplied paths are sandboxed.** `cache_dir`, `state_file` and
   `log_file` must resolve inside the app folder (including symlinks), so a
   hostile config can't turn the log viewer into a file reader or the refetch
@@ -767,7 +797,7 @@ Everything the app writes stays inside its own folder:
 ## 🧪 Development
 
 ```bash
-python -m unittest discover -s tests -v   # 311 tests
+python -m unittest discover -s tests -v   # 323 tests
 ```
 
 - `wallpaper.py` — shared, platform-agnostic compositing
@@ -792,6 +822,9 @@ CI. Platform-specific tests skip cleanly on the other OS.
 | Steam test says "no player returned" | Wrong API key or SteamID64; re-check both in the Steam section |
 | Nothing themes even though the key works | The game must be *your* last-played (play it for a minute) or running; check the Activity log in the UI |
 | UI won't open at 127.0.0.1:8765 | Something else uses the port: `python main.py --ui --port 8800` |
+| Another PC cannot open the UI | Enable LAN access with a password, save, and restart `SteamThemeUI`; use the host PC's private IP and allow Python on Private networks in the firewall |
+| LAN UI returns 401 | Use the configured LAN username/password. The full UI requires the credential when LAN listening is active |
+| LAN UI returns 403 | Use a direct private IP or the host PC's name, not an arbitrary DNS/domain name; cross-origin requests are intentionally blocked |
 | Wallpaper didn't change | `cache/` was deleted — use **Full refetch** in the UI (note: re-runs upscaling — Topaz credits or ComfyUI GPU time) |
 | Windows theme looks "half applied" after unlock | Expected occasionally; the unlock task re-applies it. Re-run `python main.py --reapply` |
 | SignalRGB lighting never changes | SignalRGB must be running with local API (Pro). Restart it once after the first theme so it discovers the effect files |
@@ -814,6 +847,15 @@ CI. Platform-specific tests skip cleanly on the other OS.
 
 ## 📜 Changelog
 
+- **1.13.0** — **credential-protected LAN web UI**: General now has an opt-in
+  LAN section with a username and 12+ character password. Only a PBKDF2 hash
+  is stored; authentication compares derived hashes. The hash is omitted from
+  browser config responses, and blank passwords preserve the stored credential.
+  The listener binds to all IPv4 interfaces only when enabled with a valid
+  credential. Every UI/API/art request requires login, and strict
+  Host/Origin/Sec-Fetch-Site checks remain in place for direct private IPs and
+  the host PC's name. Includes listener
+  status/restart guidance and twelve Windows/Linux security regressions.
 - **1.12.6** — **security hardening + Windows/cross-process concurrency**:
   integrates the full hardening pass (path/symlink containment, Konsole
   profile-injection protection, bounded streamed downloads, robust config/UI

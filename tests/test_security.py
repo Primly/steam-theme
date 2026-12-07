@@ -414,6 +414,9 @@ class TestExcludeSet(unittest.TestCase):
 class UIServerFixture(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        # Never let a developer's enabled LAN credential gate unrelated tests.
+        cls.config_patch = mock.patch.object(webui, "load_config", lambda: {})
+        cls.config_patch.start()
         cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), webui.Handler)
         cls.port = cls.httpd.server_address[1]
         threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
@@ -421,6 +424,8 @@ class UIServerFixture(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.httpd.shutdown()
+        cls.httpd.server_close()
+        cls.config_patch.stop()
 
     def req(self, path, body=None, raw=None):
         method = "POST" if (body is not None or raw is not None) else "GET"

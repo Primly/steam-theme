@@ -204,6 +204,21 @@
   <div class="row">
     <div class="switch"><input type="checkbox" id="nowPlaying"><span>Theme games the moment they launch (now playing)</span></div>
   </div>
+  <div class="sub">LAN web access</div>
+  <div class="row">
+    <div class="switch"><input type="checkbox" id="lanEnabled"><span>Allow other PCs on this trusted LAN to open the full Steam Theme UI</span></div>
+  </div>
+  <div class="row">
+    <label for="lanUsername">LAN username</label>
+    <input id="lanUsername" type="text" autocomplete="username" maxlength="64" placeholder="admin">
+  </div>
+  <div class="row">
+    <label for="lanPassword">LAN password</label>
+    <input id="lanPassword" type="password" autocomplete="new-password" maxlength="256" placeholder="12+ characters; blank keeps the current password">
+    <button onclick="togglePw('lanPassword')">Show</button>
+  </div>
+  <p class="hint">Requires a restart of the UI after changing the enabled toggle. Then open <code>http://THIS-PC-NAME-OR-PRIVATE-IP:8765</code> on another PC and enter this credential. The authenticated UI includes settings, API keys, and theme controls. Basic Auth uses HTTP here, so enable only on a trusted LAN; do not port-forward it to the internet.</p>
+  <p class="hint" id="lanStatus"></p>
 </section>
 
 <section id="tab-games" class="panel">
@@ -845,6 +860,14 @@ async function load() {
     ? "Enable upscaling in the Upscaling section first" : "";
   setV("excludes", (cfg.exclude_appids || []).join(", "));
   setC("nowPlaying", cfg.now_playing !== false);
+  const lan = cfg.lan || {};
+  setC("lanEnabled", lan.enabled === true);
+  setV("lanUsername", lan.username || "admin");
+  setV("lanPassword", "");
+  document.getElementById("lanStatus").textContent = st0.lan_listening
+    ? "Listening on the LAN; credential required."
+    : (lan.enabled ? "Enabled; restart SteamThemeUI to begin LAN listening."
+                   : "LAN access is off; the UI is localhost-only.");
   setV("customGames", (cfg.custom_games || [])
     .map(e => [e.process, e.appid ?? "", e.name ?? ""].join(" | ").replace(/(\s*\|\s*)+$/, ""))
     .join("\n"));
@@ -923,6 +946,10 @@ async function save(apply) {
   cfg.poll_interval_seconds = parseInt(v("poll")) || 30;
   cfg.exclude_appids = v("excludes").split(",").map(s => parseInt(s.trim())).filter(n => !isNaN(n));
   cfg.now_playing = document.getElementById("nowPlaying").checked;
+  const lanPassword = v("lanPassword");
+  cfg.lan = {enabled: document.getElementById("lanEnabled").checked,
+             username: v("lanUsername") || "admin"};
+  if (lanPassword) cfg.lan.password = lanPassword;  // server stores only a hash
   cfg.custom_games = document.getElementById("customGames").value.split("\n")
     .map(l => l.trim()).filter(Boolean).map(l => {
       const parts = l.split("|").map(s => s.trim());
@@ -1003,7 +1030,15 @@ async function save(apply) {
 
   const r = await api("/api/config", cfg);
   const st = document.getElementById("saveState");
-  st.textContent = r.ok ? "saved " + new Date().toLocaleTimeString() : "save failed: " + r.error;
+  let saveMessage = r.ok ? "saved " + new Date().toLocaleTimeString()
+                         : "save failed: " + r.error;
+  if (r.ok && r.lan_restart_required)
+    saveMessage += " — restart SteamThemeUI to apply the LAN listen change";
+  st.textContent = saveMessage;
+  if (r.ok) {
+    setV("lanPassword", "");
+    delete cfg.lan.password;
+  }
   if (r.ok && apply) {
     const rr = await api("/api/run-now", {});
     st.textContent += " — " + (rr.detail || "");
